@@ -98,7 +98,7 @@ const KEEPALIVE_MS = envMs('KEEPALIVE_MS', 15000, { allowZero: true });
 // to keep trying in total (0 turns it off), and how long a try may produce no
 // token at all before it counts as stuck and is sent again
 const PATIENT_MS = envMs('PATIENT_MS', 3600000, { allowZero: true });
-const STUCK_MS = envMs('STUCK_MS', 120000);
+const STUCK_MS = envMs('STUCK_MS', 600000);
 // Pauses between tries: the base pause after NVIDIA fails (it grows with each
 // failure in a row), and the first pause after a 429 (it doubles, up to 4x)
 const RETRY_PAUSE_MS = envMs('RETRY_PAUSE_MS', 5000);
@@ -531,7 +531,7 @@ const cutOffAfterHeaders = err => Boolean(err.response) && err.response.status <
 // One try at NVIDIA for exactly one model. Rejected errors carry `nimModel`,
 // `nimMessage` (NVIDIA's own explanation) and `nimElapsed`, and the failure
 // is logged — except when `signal` cancelled the try, which the caller explains.
-async function callModelOnce(baseRequest, model, signal, attempt) {
+async function callModelOnce(baseRequest, model, signal, attempt, timeoutMs = REQUEST_TIMEOUT_MS) {
   const started = Date.now();
   try {
     return await axios.post(
@@ -543,7 +543,7 @@ async function callModelOnce(baseRequest, model, signal, attempt) {
           'Content-Type': 'application/json'
         },
         responseType: baseRequest.stream ? 'stream' : 'json',
-        timeout: REQUEST_TIMEOUT_MS,
+        timeout: timeoutMs,
         signal
       }
     );
@@ -960,7 +960,9 @@ app.post('/v1/chat/completions', async (req, res) => {
       let outcome;
       let gotStream = false;
       try {
-        const response = await callModelOnce(baseRequest, nimModel, tryCtrl.signal, attempt);
+        // The stuck timer decides when a try has waited long enough; NVIDIA's own
+        // answer limit only backs it up, so it must not cut a try off sooner
+        const response = await callModelOnce(baseRequest, nimModel, tryCtrl.signal, attempt, Math.max(REQUEST_TIMEOUT_MS, STUCK_MS + 30000));
         if (attempt === 1) console.log('[PROXY] Model used:', nimModel);
         gotStream = true;
         upstreamStream = response.data;

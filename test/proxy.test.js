@@ -737,7 +737,7 @@ describe('patient streaming: keeps asking NVIDIA until a streamed reply complete
       await nim.close();
     }
   });
-  // Same rules as the 1 hour / 2 min defaults, scaled down
+  // Same rules as the 1 hour / 10 min defaults, scaled down
   const setup = async (mockOptions, env = {}) => {
     const nim = await startMockNim(mockOptions);
     const proxy = await startProxy(nim.url, {
@@ -754,7 +754,7 @@ describe('patient streaming: keeps asking NVIDIA until a streamed reply complete
     const nim = await startMockNim();
     const proxy = await startProxy(nim.url, { SKIP_VALIDATION: 'true' });
     started.push({ proxy, nim });
-    assert.ok(proxy.logs().includes('[CONFIG] Patient streaming: keeps trying for up to 60 min, resends a try that is silent for 120s'), proxy.logs());
+    assert.ok(proxy.logs().includes('[CONFIG] Patient streaming: keeps trying for up to 60 min, resends a try that is silent for 600s'), proxy.logs());
   });
 
   it('resends tries NVIDIA never answers, and streams the reply from the one it does', async () => {
@@ -769,6 +769,14 @@ describe('patient streaming: keeps asking NVIDIA until a streamed reply complete
     assert.match(proxy.logs(), /z-ai\/glm-5\.3-flash try 1 nothing for 0\.4s, cancelled after 0\.\d+s — trying again in/);
     assert.match(proxy.logs(), /z-ai\/glm-5\.3-flash try 3: first token after/);
     await proxy.waitForLog('on try 3', 2000);
+  });
+
+  it("gives each try its full stuck time, even past the proxy's answer timeout", async () => {
+    // NVIDIA starts answering after 0.7 s: later than REQUEST_TIMEOUT_MS, sooner than STUCK_MS
+    const { proxy, nim } = await setup({ headerDelayMs: 700 }, { REQUEST_TIMEOUT_MS: '300', STUCK_MS: '1500' });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.equal(nim.requests.length, 1);
   });
 
   it('resends a try that answered 200 but then stayed silent', async () => {
