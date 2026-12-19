@@ -97,7 +97,7 @@ const KEEPALIVE_MS = envMs('KEEPALIVE_MS', 15000, { allowZero: true });
 // Patient mode for streamed replies (see "Patient streaming" below): how long
 // to keep trying in total (0 turns it off), and how long a try may produce no
 // token at all before it counts as stuck and is sent again
-const PATIENT_MS = envMs('PATIENT_MS', 1200000, { allowZero: true });
+const PATIENT_MS = envMs('PATIENT_MS', 3600000, { allowZero: true });
 const STUCK_MS = envMs('STUCK_MS', 120000);
 // Pauses between tries: the base pause after NVIDIA fails (it grows with each
 // failure in a row), and the first pause after a 429 (it doubles, up to 4x)
