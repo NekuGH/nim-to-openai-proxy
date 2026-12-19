@@ -107,6 +107,20 @@ The proxy only ever uses the model you asked for. If it fails, you get the error
 
 A model name that isn't in the table above is rejected with an "Unknown model" error that lists the valid names.
 
+### Patient mode: keeps asking until a reply completes
+
+On NVIDIA's free tier a busy model (Kimi, GLM, MiniMax) either answers within seconds or leaves your request queued until NVIDIA kills it with a 500 or 504 after about 10 minutes. So for streamed replies the proxy keeps trying, on your one key, until a reply completes:
+
+- A try that produces nothing at all for 2 minutes (`STUCK_MS`) is cancelled and sent again. A model that is thinking keeps its try, however long it thinks.
+- A try that NVIDIA fails before any reply text (an error mid-thought, a dropped connection, an empty reply) is sent again after a short pause that grows with each failure in a row.
+- A 429 is waited out: as long as NVIDIA says, otherwise 1, then 2, then 4 minutes.
+- It stops after 20 minutes in total (`PATIENT_MS`) with one clear error, or as soon as you press stop. Errors that trying again can't fix (bad key, unknown or retired model, chat too long) fail at once.
+- Until reply text arrives your client only gets invisible keep-alives, so the failed tries never show. Once text has started, a failure can't be retried without showing the text twice, so it is reported.
+- The log has a line for every try (`try 2: first token after 8.1s`, `try 1 nothing for 120.0s, cancelled …`), which doubles as a record of when a model was free.
+- A client can send the header `X-Proxy-Status: 1` to get `: proxy-status waiting` / `: proxy-status started` lines (SSE comments other clients ignore). The Elysian app uses them for its "waiting" state.
+
+Plain (non-streamed) replies keep the quick retries described under No Fallback.
+
 ### Waiting on NVIDIA
 
 NVIDIA's free tier is often overloaded. GLM has been measured taking 1 to 3+ minutes before it sends the first word. The proxy is built for that:
@@ -180,6 +194,9 @@ After deploying, you can set these in your host's environment settings (Render: 
 | `NEMOTRON_THINKING` | `off` | Turns off thinking for `nemotron-3-ultra` and `nemotron-3.5-lightning` (default: full thinking) |
 | `DEFAULT_MAX_TOKENS` | tokens | The reply ceiling when your client sets no max tokens, or 0 ("unlimited" in JanitorAI). The model still stops when it's done; this only stops a runaway reply (default `8192`) |
 | `REQUEST_TIMEOUT_MS` | milliseconds | How long to wait for NVIDIA, for every model (default `480000` = 8 minutes): both for it to start answering and for the longest silence in the middle of a reply. A reply that keeps streaming is never cut off |
+| `PATIENT_MS` | milliseconds | How long patient mode keeps trying a streamed reply (default `1200000` = 20 minutes; `0` turns patient mode off) |
+| `STUCK_MS` | milliseconds | How long a try may produce nothing at all before it is sent again (default `120000` = 2 minutes) |
+| `RETRY_PAUSE_MS` / `RATE_LIMIT_PAUSE_MS` | milliseconds | Patient mode's pauses: after an NVIDIA failure (default `5000`, growing) and after a 429 without Retry-After (default `60000`, doubling up to 4x) |
 | `KEEPALIVE_MS` | milliseconds | How often a waiting reply gets an invisible keep-alive (default `15000`; `0` turns it off). Keep it well under 100 s on Render |
 | `INSTRUCTIONS_POSITION` | `bottom` / `top` | Where the instructions go: after the chat (default) or in the system prompt |
 | `INSTRUCTIONS_PATH` | file path | Check this file for instructions first, before the usual places |

@@ -32,7 +32,13 @@
 // in order, to the first chat requests instead of a reply ({ cutOff: true }
 // instead sends 200 and half a body, then drops the connection, and `raw`
 // sends that exact body text, e.g. '' for an empty error, and `inBand`
-// answers 200 and then sends that error object as a stream frame); `answer` replaces
+// answers 200 and then sends that error object as a stream frame; `hang`
+// never answers at all, `hangAfterHeaders` answers 200 and then stays silent,
+// `thinkThenError` streams some thinking and then that error object,
+// `thinkThenHang` streams some thinking and then stays silent, `slowThink`
+// ({ chunks, gapMs }) thinks slowly but steadily and then answers, `textThenError`
+// streams some reply text and then that error object; `headers` adds
+// response headers to a status failure, e.g. Retry-After); `answer` replaces
 // the reply text and `chunkSize` sets how many characters each streamed piece
 // of it carries.
 
@@ -285,6 +291,39 @@ function startMockNim({ headerDelayMs = 0, midStreamSilenceMs = 0, failures = []
         if (res.destroyed) return;
 
         const failure = pendingFailures.shift();
+        // Queued at NVIDIA and never served: only the client giving up ends it
+        if (failure?.hang) return;
+        if (failure?.hangAfterHeaders) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          return res.write('');
+        }
+        if (failure?.thinkThenError || failure?.thinkThenHang) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify(chunk(body.model, { role: 'assistant', content: '' }))}\n\n`);
+          for (const piece of ['Let me ', 'think about ', 'this.']) {
+            res.write(`data: ${JSON.stringify(chunk(body.model, { content: null, reasoning_content: piece }))}\n\n`);
+          }
+          if (failure.thinkThenHang) return;
+          return res.end(`data: ${JSON.stringify({ error: failure.thinkThenError })}\n\ndata: [DONE]\n\n`);
+        }
+        if (failure?.slowThink) {
+          // Thinks steadily but slowly, then answers normally
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          for (let i = 0; i < failure.slowThink.chunks; i++) {
+            if (res.destroyed) return;
+            res.write(`data: ${JSON.stringify(chunk(body.model, { content: null, reasoning_content: `step ${i}. ` }))}\n\n`);
+            await sleep(failure.slowThink.gapMs);
+          }
+          if (res.destroyed) return;
+          res.write(`data: ${JSON.stringify(chunk(body.model, { content: answerFor(body.model, answer) }))}\n\n`);
+          res.write(`data: ${JSON.stringify(chunk(body.model, {}, 'stop'))}\n\n`);
+          return res.end('data: [DONE]\n\n');
+        }
+        if (failure?.textThenError) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify(chunk(body.model, { content: 'Partial reply' }))}\n\n`);
+          return res.end(`data: ${JSON.stringify({ error: failure.textThenError })}\n\ndata: [DONE]\n\n`);
+        }
         if (failure?.cutOff) {
           res.writeHead(200, { 'Content-Type': body.stream ? 'text/event-stream' : 'application/json' });
           res.write(body.stream ? 'data: {"choices":[{"delta":{"content":"Hal' : '{"id":"x","choices":[{"message":{"content":"Hal');
@@ -295,10 +334,13 @@ function startMockNim({ headerDelayMs = 0, midStreamSilenceMs = 0, failures = []
           return res.end(`data: ${JSON.stringify({ error: failure.inBand })}\n\ndata: [DONE]\n\n`);
         }
         if (failure?.raw !== undefined) {
-          res.writeHead(failure.status, { 'Content-Type': 'application/json' });
+          res.writeHead(failure.status, { 'Content-Type': 'application/json', ...failure.headers });
           return res.end(failure.raw);
         }
-        if (failure) return sendJson(res, failure.status, failure.body ?? { error: { message: `mock failure ${failure.status}` } });
+        if (failure) {
+          res.writeHead(failure.status, { 'Content-Type': 'application/json', ...failure.headers });
+          return res.end(JSON.stringify(failure.body ?? { error: { message: `mock failure ${failure.status}` } }));
+        }
 
         if (body.stream) return streamCompletion(res, body, p, { silenceMs: midStreamSilenceMs, answerOverride: answer, chunkSize });
         return sendJson(res, 200, completion(body, p, answer));
