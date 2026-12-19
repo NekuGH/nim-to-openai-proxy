@@ -737,7 +737,7 @@ describe('patient streaming: keeps asking NVIDIA until a streamed reply complete
       await nim.close();
     }
   });
-  // Same rules as the 20 min / 2 min defaults, scaled down
+  // Same rules as the 1 hour / 2 min defaults, scaled down
   const setup = async (mockOptions, env = {}) => {
     const nim = await startMockNim(mockOptions);
     const proxy = await startProxy(nim.url, {
@@ -754,7 +754,7 @@ describe('patient streaming: keeps asking NVIDIA until a streamed reply complete
     const nim = await startMockNim();
     const proxy = await startProxy(nim.url, { SKIP_VALIDATION: 'true' });
     started.push({ proxy, nim });
-    assert.ok(proxy.logs().includes('[CONFIG] Patient streaming: keeps trying for up to 20 min, resends a try that is silent for 120s'), proxy.logs());
+    assert.ok(proxy.logs().includes('[CONFIG] Patient streaming: keeps trying for up to 60 min, resends a try that is silent for 120s'), proxy.logs());
   });
 
   it('resends tries NVIDIA never answers, and streams the reply from the one it does', async () => {
