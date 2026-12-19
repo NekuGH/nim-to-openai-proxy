@@ -66,8 +66,11 @@ const PROFILES = {
     maxTokens: REPLY_TOKENS + 4096
   },
   'minimax-low': { model: 'minimaxai/minimax-m3.1-flash', kwargs: { reasoning_effort: 'low' }, maxTokens: REPLY_TOKENS + HEADROOM.low },
-  // Mistral takes its effort as a top-level field, not in chat_template_kwargs
-  'mistral-low': { model: 'mistralai/mistral-large-4-1t-a52b', fields: { reasoning_effort: 'low' }, maxTokens: REPLY_TOKENS + HEADROOM.low }
+  // Qwen and Inkling take their effort as a top-level field
+  'qwen-high': { model: 'qwen/qwen4-35b-a3b', fields: { reasoning_effort: 'high' }, maxTokens: REPLY_TOKENS + HEADROOM.high },
+  'qwen-none': { model: 'qwen/qwen4-35b-a3b', fields: { reasoning_effort: 'none' }, maxTokens: REPLY_TOKENS },
+  'inkling-small-high': { model: 'thinkingmachines/inkling-2-small', fields: { reasoning_effort: 'high' }, maxTokens: REPLY_TOKENS + HEADROOM.high },
+  'inkling-mini-high': { model: 'thinkingmachines/inkling-2-mini', fields: { reasoning_effort: 'high' }, maxTokens: REPLY_TOKENS + HEADROOM.high }
 };
 
 const profileNames = list(process.env.PROFILES, Object.keys(PROFILES));

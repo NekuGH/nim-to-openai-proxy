@@ -12,7 +12,8 @@ const axios = require('axios');
 const PROXY_URL = (process.env.PROXY_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const CLIENT_AUTH_KEY = process.env.CLIENT_AUTH_KEY;
 const MODELS = (process.env.MODELS ||
-  'nemotron-3-ultra,nemotron-3.5-lightning,nemotron-3.5-super-vl,glm-5.3-flash,kimi-k3.1-pro,minimax-m3.1-flash,mistral-large-4')
+  'nemotron-3-ultra,nemotron-3.5-lightning,nemotron-3.5-super-vl,glm-5.3-flash,kimi-k3.1-pro,minimax-m3.1-flash,' +
+  'qwen4-35b-a3b,inkling-2-small,inkling-2-mini')
   .split(',')
   .map(m => m.trim())
   .filter(Boolean);

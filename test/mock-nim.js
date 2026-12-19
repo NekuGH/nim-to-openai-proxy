@@ -15,12 +15,13 @@
 //   nvidia/nemotron-3.5-super-vl-120b-a12b: think unless enable_thinking is
 //   false.
 // - minimaxai/minimax-m3.1-flash: always thinks (adaptively).
-// - mistralai/mistral-large-4-1t-a52b: always thinks; a top-level
-//   reasoning_effort other than low/medium/high is a 400 (none means high),
-//   and the template's message rules apply: start with user/system, no system
-//   right after an assistant, no empty assistant message, and a chat ending in
-//   an assistant message needs continue_final_message (hosted NIM: a bare 400).
-// - Retired models (deepseek-ai/deepseek-v4.1-flash) answer 410 Gone.
+// - qwen/qwen4-35b-a3b: a top-level reasoning_effort of none (no thinking),
+//   low, high or xhigh (default high); medium, max and reasoning_budget are
+//   400s, and so is a temperature over 2.
+// - thinkingmachines/inkling-2-small, thinkingmachines/inkling-2-mini: always
+//   think, even with reasoning_effort none; low up to max are accepted, other
+//   values and a temperature over 2 are 400s.
+// - Retired models (DeepSeek V4.1 Flash, Mistral Large 4) answer 410 Gone.
 //
 // GLM-5.3-Flash streams its thinking as "reasoning", the others as
 // "reasoning_content", so both field names the proxy handles get exercised.
@@ -48,38 +49,25 @@ const CATALOG = [
   'z-ai/glm-5.3-flash',
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'minimaxai/minimax-m3.1-flash',
-  'mistralai/mistral-large-4-1t-a52b'
+  'qwen/qwen4-35b-a3b',
+  'thinkingmachines/inkling-2-small',
+  'thinkingmachines/inkling-2-mini'
 ];
 
 const GLM_MODELS = ['z-ai/glm-5.3', 'z-ai/glm-5.3-flash'];
 const KIMI = 'moonshotai/kimi-k3.1-pro';
 const KIMI_EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
 // NVIDIA answers 410 Gone once a model reaches its end of life
-const RETIRED = { 'deepseek-ai/deepseek-v4.1-flash': '2026-11-16T08:00:00Z' };
+const RETIRED = {
+  'deepseek-ai/deepseek-v4.1-flash': '2026-11-16T08:00:00Z',
+  'mistralai/mistral-large-4-1t-a52b': '2026-12-15T09:00:00Z'
+};
 const SUPER_VL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 const MINIMAX = 'minimaxai/minimax-m3.1-flash';
-const MISTRAL = 'mistralai/mistral-large-4-1t-a52b';
-
-// Mistral Large 4's template rules (it raises, which NIM returns as a 400)
-function mistralProblem(body) {
-  const effort = body.reasoning_effort ?? 'high';
-  if (!['low', 'medium', 'high'].includes(effort)) return 'reasoning_effort must be one of "low", "medium", "high"';
-  const msgs = body.messages || [];
-  if (msgs.length > 0 && !['user', 'system'].includes(msgs[0].role)) {
-    return `Conversation must start with a user or system message, got ${msgs[0].role}.`;
-  }
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i];
-    if (m.role === 'assistant' && (m.content == null || m.content === '' || m.content.length === 0) && !m.tool_calls?.length) {
-      return 'Assistant message must have a string or a list of chunks in content or a list of tool calls.';
-    }
-    if (i > 0 && m.role === 'system' && msgs[i - 1].role === 'assistant') {
-      return "Unexpected role 'system' after role 'assistant'";
-    }
-  }
-  if (msgs.at(-1)?.role === 'assistant' && body.continue_final_message !== true) return 'Invalid request';
-  return null;
-}
+const QWEN = 'qwen/qwen4-35b-a3b';
+const QWEN_EFFORTS = ['none', 'low', 'high', 'xhigh'];
+const INKLINGS = ['thinkingmachines/inkling-2-small', 'thinkingmachines/inkling-2-mini'];
+const INKLING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 // Polish diacritics are multi-byte in UTF-8; the stream writer splits one of
 // them across two writes to check the proxy reassembles it correctly.
@@ -151,10 +139,22 @@ function plan(body) {
     return { thinking: true, leakReasoning: false, effort: kwargs?.reasoning_effort ?? 'unset', reasoningField: 'reasoning_content' };
   }
 
-  if (model === MISTRAL) {
-    const problem = mistralProblem(body);
-    if (problem) throw new HttpError(400, problem);
-    return { thinking: true, leakReasoning: false, effort: body.reasoning_effort ?? 'high', reasoningField: 'reasoning_content' };
+  if (model === QWEN) {
+    const effort = body.reasoning_effort ?? 'high';
+    if (!QWEN_EFFORTS.includes(effort)) throw new HttpError(400, 'Invalid request');
+    if (kwargs?.reasoning_budget !== undefined) throw new HttpError(400, 'Invalid request');
+    if (typeof body.temperature === 'number' && body.temperature > 2) throw new HttpError(400, 'temperature must be at most 2');
+    const thinking = effort !== 'none';
+    return { thinking, leakReasoning: false, effort: thinking ? effort : null, reasoningField: 'reasoning_content' };
+  }
+
+  if (INKLINGS.includes(model)) {
+    const effort = body.reasoning_effort ?? 'medium';
+    if (!INKLING_EFFORTS.includes(effort)) throw new HttpError(400, `Invalid reasoning_effort: ${effort}`);
+    if (typeof body.temperature === 'number' && body.temperature > 2) throw new HttpError(400, 'temperature must be at most 2');
+    if (body.top_p !== undefined && !(body.top_p > 0 && body.top_p <= 1)) throw new HttpError(400, 'top_p must be in (0, 1]');
+    // Thinks whatever it is told
+    return { thinking: true, leakReasoning: false, effort, reasoningField: 'reasoning_content' };
   }
 
   // Other catalog models: plain replies, no thinking
