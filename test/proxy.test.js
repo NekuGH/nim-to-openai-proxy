@@ -39,7 +39,8 @@ async function startProxy(nimUrl, extraEnv = {}) {
     'GLM_REASONING_EFFORT', 'DEEPSEEK_REASONING_EFFORT', 'KIMI_REASONING_EFFORT', 'REQUEST_TIMEOUT_MS', 'KEEPALIVE_MS', 'RENDER_GIT_COMMIT',
     'MINIMAX_REASONING_EFFORT', 'MISTRAL_REASONING_EFFORT', 'QWEN_REASONING_EFFORT', 'INKLING_REASONING_EFFORT',
     'SUPER_VL_THINKING_BUDGET', 'DEFAULT_MAX_TOKENS', 'NEMOTRON_THINKING',
-    'INSTRUCTIONS_PATH', 'INSTRUCTIONS_POSITION', 'LOREBOOK_PATH', 'LOREBOOK_SCAN_DEPTH', 'LOREBOOK_TOKEN_BUDGET']) {
+    'INSTRUCTIONS_PATH', 'INSTRUCTIONS_POSITION', 'LOREBOOK_PATH', 'LOREBOOK_SCAN_DEPTH', 'LOREBOOK_TOKEN_BUDGET',
+    'PATIENT_MS', 'STUCK_MS', 'RETRY_PAUSE_MS', 'RATE_LIMIT_PAUSE_MS']) {
     delete env[k];
   }
   Object.assign(env, {
@@ -80,8 +81,8 @@ async function startProxy(nimUrl, extraEnv = {}) {
   return proxy;
 }
 
-function chat(proxy, body, { auth = CLIENT_KEY, signal } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
+function chat(proxy, body, { auth = CLIENT_KEY, signal, headers: extraHeaders = {} } = {}) {
+  const headers = { 'Content-Type': 'application/json', ...extraHeaders };
   if (auth) headers.Authorization = `Bearer ${auth}`;
   return fetch(`${proxy.url}/v1/chat/completions`, {
     method: 'POST',
@@ -488,8 +489,9 @@ describe('upstream timeout', () => {
   before(async () => {
     slowNim = await startMockNim({ headerDelayMs: 3000 });
     quietNim = await startMockNim({ midStreamSilenceMs: 3000 });
-    slowProxy = await startProxy(slowNim.url, { REQUEST_TIMEOUT_MS: '1000', SKIP_VALIDATION: 'true' });
-    quietProxy = await startProxy(quietNim.url, { REQUEST_TIMEOUT_MS: '1000', SKIP_VALIDATION: 'true' });
+    // Patient mode off: these check the single-try timeouts
+    slowProxy = await startProxy(slowNim.url, { REQUEST_TIMEOUT_MS: '1000', SKIP_VALIDATION: 'true', PATIENT_MS: '0' });
+    quietProxy = await startProxy(quietNim.url, { REQUEST_TIMEOUT_MS: '1000', SKIP_VALIDATION: 'true', PATIENT_MS: '0' });
   });
 
   after(async () => {
@@ -573,9 +575,11 @@ describe('NVIDIA errors and retries', () => {
       await nim.close();
     }
   });
+  // The quick retries of plain replies; streams get them too with patient mode
+  // off (patient streaming has its own suite)
   const setup = async (mockOptions, env = {}) => {
     const nim = await startMockNim(mockOptions);
-    const proxy = await startProxy(nim.url, { SKIP_VALIDATION: 'true', ...env });
+    const proxy = await startProxy(nim.url, { SKIP_VALIDATION: 'true', PATIENT_MS: '0', ...env });
     started.push({ proxy, nim });
     return { proxy, nim };
   };
@@ -720,6 +724,179 @@ describe('NVIDIA errors and retries', () => {
     const bad = await chat(always.proxy, { model: 'nemotron-3-ultra', messages: MESSAGES });
     assert.equal(bad.status, 529);
     assert.equal(always.nim.requests.length, 3);
+  });
+});
+
+// ─── Patient streaming ─────────────────────────────────────────────────────
+
+describe('patient streaming: keeps asking NVIDIA until a streamed reply completes', () => {
+  const started = [];
+  after(async () => {
+    for (const { proxy, nim } of started) {
+      await proxy.stop();
+      await nim.close();
+    }
+  });
+  // Same rules as the 20 min / 2 min defaults, scaled down
+  const setup = async (mockOptions, env = {}) => {
+    const nim = await startMockNim(mockOptions);
+    const proxy = await startProxy(nim.url, {
+      SKIP_VALIDATION: 'true', PATIENT_MS: '6000', STUCK_MS: '400', RETRY_PAUSE_MS: '50', RATE_LIMIT_PAUSE_MS: '200', ...env
+    });
+    started.push({ proxy, nim });
+    return { proxy, nim };
+  };
+  const REPLY = answerFor('z-ai/glm-5.3-flash');
+  const ask = (proxy, options) => chat(proxy, { model: 'glm-5.3-flash', messages: MESSAGES, stream: true }, options);
+  const errorChunks = chunks => chunks.filter(c => c.error);
+
+  it('logs that it is on by default', async () => {
+    const nim = await startMockNim();
+    const proxy = await startProxy(nim.url, { SKIP_VALIDATION: 'true' });
+    started.push({ proxy, nim });
+    assert.ok(proxy.logs().includes('[CONFIG] Patient streaming: keeps trying for up to 20 min, resends a try that is silent for 120s'), proxy.logs());
+  });
+
+  it('resends tries NVIDIA never answers, and streams the reply from the one it does', async () => {
+    const { proxy, nim } = await setup({ failures: [{ hang: true }, { hang: true }] });
+    const res = await ask(proxy);
+    assert.equal(res.status, 200);
+    const chunks = parseSse(await res.text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.deepEqual(errorChunks(chunks), [], 'the failed tries must not show');
+    assert.equal(nim.requests.length, 3);
+    await waitFor(() => nim.disconnects() >= 2, 'the stuck tries were not cancelled at NVIDIA');
+    assert.match(proxy.logs(), /z-ai\/glm-5\.3-flash try 1 nothing for 0\.4s, cancelled after 0\.\d+s — trying again in/);
+    assert.match(proxy.logs(), /z-ai\/glm-5\.3-flash try 3: first token after/);
+    await proxy.waitForLog('on try 3', 2000);
+  });
+
+  it('resends a try that answered 200 but then stayed silent', async () => {
+    const { proxy, nim } = await setup({ failures: [{ hangAfterHeaders: true }] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.equal(nim.requests.length, 2);
+  });
+
+  it('retries a try that died mid-thought, without showing the error', async () => {
+    const DIED = { thinkThenError: { message: 'Internal error while making inference request', code: 500 } };
+    const { proxy, nim } = await setup({ failures: [DIED, DIED] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.deepEqual(errorChunks(chunks), []);
+    assert.equal(nim.requests.length, 3);
+    assert.match(proxy.logs(), /try 1 failed: 500 Internal error while making inference request after/);
+  });
+
+  it('keeps waiting while the model thinks, but resends once its thinking stops', async () => {
+    const { proxy, nim } = await setup({ failures: [{ thinkThenHang: true }] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.equal(nim.requests.length, 2);
+    assert.match(proxy.logs(), /try 1: first token after/);
+  });
+
+  it('never cuts off a model that thinks slowly but steadily', async () => {
+    // 8 thoughts 150 ms apart: 1.2 s in all, three times the 0.4 s stuck limit
+    const { proxy, nim } = await setup({ failures: [{ slowThink: { chunks: 8, gapMs: 150 } }] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.equal(nim.requests.length, 1);
+  });
+
+  it('retries an error NVIDIA sends inside the stream before the reply started', async () => {
+    const { proxy, nim } = await setup({ failures: [{ inBand: { message: 'Internal error while making inference request', code: 500 } }] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.equal(nim.requests.length, 2);
+  });
+
+  it('waits out a 429 for as long as NVIDIA asks', async () => {
+    const { proxy, nim } = await setup({ failures: [{ status: 429, headers: { 'Retry-After': '1' } }] });
+    const begun = Date.now();
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.ok(Date.now() - begun >= 950, `retried after ${Date.now() - begun} ms, before NVIDIA's Retry-After`);
+    assert.equal(nim.requests.length, 2);
+    assert.match(proxy.logs(), /try 1 rate-limited \(429\) after [\d.]+s — trying again in 1\.0s/);
+  });
+
+  it('pauses longer after each 429 when NVIDIA gives no wait', async () => {
+    const { proxy, nim } = await setup({ failures: [{ status: 429 }, { status: 429 }] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), REPLY);
+    assert.equal(nim.requests.length, 3);
+    assert.match(proxy.logs(), /try 1 rate-limited \(429\) after [\d.]+s — trying again in 0\.2s/);
+    assert.match(proxy.logs(), /try 2 rate-limited \(429\) after [\d.]+s — trying again in 0\.4s/);
+  });
+
+  it('fails at once on errors that trying again cannot fix', async () => {
+    const TOO_LONG = { status: 400, body: { message: 'Invalid request', details: { type: 'context_length', limit: 262144, actual: 262323 } } };
+    for (const failure of [GONE, TOO_LONG]) {
+      const { proxy, nim } = await setup({ failures: [failure] });
+      const res = await ask(proxy);
+      assert.equal(res.status, failure.status);
+      const { error } = await res.json();
+      assert.match(error.message, new RegExp(`^NVIDIA NIM error ${failure.status} \\(z-ai/glm-5\\.3-flash\\)`));
+      assert.equal(nim.requests.length, 1, `${failure.status} must not be retried`);
+    }
+  });
+
+  it("gives up after PATIENT_MS with a message that says NVIDIA had no slot", async () => {
+    const { proxy, nim } = await setup({ failures: Array(20).fill({ hang: true }) }, { PATIENT_MS: '1500', KEEPALIVE_MS: '100' });
+    const begun = Date.now();
+    const res = await ask(proxy);
+    assert.equal(res.status, 200, 'keep-alive already sent the 200');
+    const chunks = parseSse(await res.text());
+    const elapsed = Date.now() - begun;
+    assert.ok(elapsed >= 1000 && elapsed < 3000, `gave up after ${elapsed} ms`);
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0].error.code, 504);
+    assert.match(chunks[0].error.message, /^NVIDIA had no free slot for z-ai\/glm-5\.3-flash: \d tries over 1 min got no reply started/);
+    assert.ok(nim.requests.length >= 3, `${nim.requests.length} tries`);
+  });
+
+  it('does not retry once reply text has reached the client', async () => {
+    const { proxy, nim } = await setup({ failures: [{ textThenError: { message: 'Internal error while making inference request', code: 500 } }] });
+    const chunks = parseSse(await (await ask(proxy)).text());
+    assert.equal(streamedContent(chunks), 'Partial reply');
+    assert.equal(errorChunks(chunks).length, 1);
+    assert.equal(errorChunks(chunks)[0].error.message, 'Internal error while making inference request');
+    assert.equal(nim.requests.length, 1);
+  });
+
+  it('stops trying when the client hangs up', async () => {
+    const { proxy, nim } = await setup({ failures: Array(20).fill({ hang: true }) });
+    const controller = new AbortController();
+    const pending = ask(proxy, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 700);
+    await assert.rejects(pending.then(r => r.text()));
+    await proxy.waitForLog('Client disconnected before NVIDIA answered; request cancelled', 2000);
+    const tries = nim.requests.length;
+    await new Promise(r => setTimeout(r, 900));
+    assert.equal(nim.requests.length, tries, 'kept trying after the client left');
+    await waitFor(() => nim.disconnects() === tries, 'a try was left open at NVIDIA');
+  });
+
+  it('tells clients that ask for it when it is waiting and when the model has started', async () => {
+    const { proxy } = await setup({ failures: [{ hang: true }] });
+    const text = await (await ask(proxy, { headers: { 'X-Proxy-Status': '1' } })).text();
+    assert.ok(text.startsWith(': proxy-status waiting\n\n'), JSON.stringify(text.slice(0, 60)));
+    const started = text.indexOf(': proxy-status started');
+    assert.ok(started > 0, 'no "started" status');
+    assert.ok(started < text.indexOf('Cze'), 'the status must come before the reply text');
+    assert.equal(text.split('proxy-status').length - 1, 2, 'each status is sent once');
+    assert.equal(streamedContent(parseSse(text)), REPLY);
+
+    const plain = await (await ask(proxy)).text();
+    assert.ok(!plain.includes('proxy-status'), 'other clients get no status lines');
+  });
+
+  it('leaves plain (non-streamed) replies to the quick retries', async () => {
+    const { proxy, nim } = await setup({ failures: [{ status: 503 }, { status: 503 }] });
+    const res = await chat(proxy, { model: 'glm-5.3-flash', messages: MESSAGES });
+    assert.equal(res.status, 503);
+    assert.equal(nim.requests.length, 2);
   });
 });
 

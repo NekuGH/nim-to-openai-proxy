@@ -94,11 +94,23 @@ const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB
 // (OpenRouter does the same), a newline before the JSON otherwise (JSON
 // allows leading whitespace). 0 turns it off.
 const KEEPALIVE_MS = envMs('KEEPALIVE_MS', 15000, { allowZero: true });
+// Patient mode for streamed replies (see "Patient streaming" below): how long
+// to keep trying in total (0 turns it off), and how long a try may produce no
+// token at all before it counts as stuck and is sent again
+const PATIENT_MS = envMs('PATIENT_MS', 1200000, { allowZero: true });
+const STUCK_MS = envMs('STUCK_MS', 120000);
+// Pauses between tries: the base pause after NVIDIA fails (it grows with each
+// failure in a row), and the first pause after a 429 (it doubles, up to 4x)
+const RETRY_PAUSE_MS = envMs('RETRY_PAUSE_MS', 5000);
+const RATE_LIMIT_PAUSE_MS = envMs('RATE_LIMIT_PAUSE_MS', 60000);
 
 console.log(`[CONFIG] Upstream timeout: ${REQUEST_TIMEOUT_MS / 1000}s`);
 console.log(KEEPALIVE_MS > 0
   ? `[CONFIG] Keep-alive: every ${KEEPALIVE_MS / 1000}s of silence`
   : '[CONFIG] Keep-alive: OFF');
+console.log(PATIENT_MS > 0
+  ? `[CONFIG] Patient streaming: keeps trying for up to ${PATIENT_MS / 60000} min, resends a try that is silent for ${STUCK_MS / 1000}s`
+  : '[CONFIG] Patient streaming: OFF');
 if (SHOW_REASONING) console.log('[CONFIG] Reasoning display: ENABLED');
 // Settings for models NVIDIA has retired: they do nothing any more
 const RETIRED_SETTINGS = {
@@ -516,53 +528,64 @@ const FAST_FAILURE_MS = Math.min(30000, Math.floor(REQUEST_TIMEOUT_MS / 4));
 // the 2xx response, which must not be mistaken for an NVIDIA error status.
 const cutOffAfterHeaders = err => Boolean(err.response) && err.response.status < 400;
 
-// Calls exactly one model and never switches to a different one. Stops early
-// when `signal` fires (the client hung up). Rejected errors carry
-// `nimMessage`, NVIDIA's own explanation.
+// One try at NVIDIA for exactly one model. Rejected errors carry `nimModel`,
+// `nimMessage` (NVIDIA's own explanation) and `nimElapsed`, and the failure
+// is logged — except when `signal` cancelled the try, which the caller explains.
+async function callModelOnce(baseRequest, model, signal, attempt) {
+  const started = Date.now();
+  try {
+    return await axios.post(
+      `${NIM_API_BASE}/chat/completions`,
+      { ...baseRequest, model },
+      {
+        headers: {
+          Authorization: `Bearer ${NIM_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        responseType: baseRequest.stream ? 'stream' : 'json',
+        timeout: REQUEST_TIMEOUT_MS,
+        signal
+      }
+    );
+  } catch (err) {
+    err.nimModel = model;
+    err.nimElapsed = Date.now() - started;
+    if (signal?.aborted) throw err;
+
+    err.nimMessage = await describeUpstreamError(err);
+    const requestBytes = Buffer.byteLength(JSON.stringify({ ...baseRequest, model }));
+    const messageCount = Array.isArray(baseRequest.messages) ? baseRequest.messages.length : 0;
+    console.warn(
+      `[PROXY] ${model} failed (attempt ${attempt}) after ${(err.nimElapsed / 1000).toFixed(1)}s:`,
+      err.response?.status || err.code || '',
+      err.nimMessage,
+      failureFacts(err, requestBytes, messageCount)
+    );
+    throw err;
+  }
+}
+
+// Calls exactly one model and never switches to a different one, with a few
+// quick retries. Stops early when `signal` fires (the client hung up). Used
+// for plain replies, and for streams when patient mode is off.
 async function callModel(baseRequest, model, signal) {
   let rateLimitRetries = 0;
   let hiccupRetries = 0;
-  const requestBytes = Buffer.byteLength(JSON.stringify({ ...baseRequest, model }));
-  const messageCount = Array.isArray(baseRequest.messages) ? baseRequest.messages.length : 0;
 
   for (let attempt = 1; ; attempt++) {
-    const started = Date.now();
     try {
-      return await axios.post(
-        `${NIM_API_BASE}/chat/completions`,
-        { ...baseRequest, model },
-        {
-          headers: {
-            Authorization: `Bearer ${NIM_API_KEY}`,
-            'Content-Type': 'application/json'
-          },
-          responseType: baseRequest.stream ? 'stream' : 'json',
-          timeout: REQUEST_TIMEOUT_MS,
-          signal
-        }
-      );
-
+      return await callModelOnce(baseRequest, model, signal, attempt);
     } catch (err) {
       if (signal?.aborted) throw err;
 
       const status = err.response?.status;
-      const elapsed = Date.now() - started;
-      err.nimModel = model;
-      err.nimMessage = await describeUpstreamError(err);
-      console.warn(
-        `[PROXY] ${model} failed (attempt ${attempt}) after ${(elapsed / 1000).toFixed(1)}s:`,
-        status || err.code || '',
-        err.nimMessage,
-        failureFacts(err, requestBytes, messageCount)
-      );
-
       let delay = null;
       if (RATE_LIMIT_STATUSES.includes(status) && rateLimitRetries < RATE_LIMIT_RETRIES) {
         rateLimitRetries++;
         delay = RATE_LIMIT_DELAY_MS;
       } else if (
         (HICCUP_STATUSES.includes(status) || (!err.response && HICCUP_CODES.includes(err.code)) || cutOffAfterHeaders(err)) &&
-        elapsed < FAST_FAILURE_MS &&
+        err.nimElapsed < FAST_FAILURE_MS &&
         hiccupRetries < HICCUP_RETRIES
       ) {
         hiccupRetries++;
@@ -574,6 +597,50 @@ async function callModel(baseRequest, model, signal) {
       if (signal?.aborted) throw err;
     }
   }
+}
+
+// ─── Patient streaming ─────────────────────────────────────────────────────
+//
+// NVIDIA's free tier either serves a request within seconds or leaves it
+// queued until its own ~10-minute limit kills it with a 500 or 504. So for a
+// streamed reply, a try that has produced no token at all for STUCK_MS before
+// the reply text started is cancelled and sent again, and so is a try NVIDIA
+// fails before the reply text started, until a reply completes or PATIENT_MS
+// runs out. Until reply text flows, the client gets nothing but keep-alives,
+// so the retries are invisible to it.
+
+// What to do after a failed try: 'rate' (rate-limited: wait longer), 'retry'
+// (NVIDIA's side failed: try again) or 'fatal' (trying again cannot help)
+function patientVerdict(err) {
+  const status = err.response?.status;
+  if (RATE_LIMIT_STATUSES.includes(status)) return 'rate';
+  if (status === 404 && /not found for account/i.test(err.nimMessage || '')) return 'fatal';
+  if (status >= 400 && status < 500 && status !== 404 && status !== 408) return 'fatal';
+  return 'retry';
+}
+
+// NVIDIA's Retry-After header, in ms (capped at 10 minutes), if it sent one
+function retryAfterMs(err) {
+  const raw = err.response?.headers?.['retry-after'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const seconds = Number(raw);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(raw) - Date.now();
+  return Number.isFinite(ms) ? Math.min(Math.max(ms, 0), 600000) : null;
+}
+
+// A random spread, so chats that got stuck together don't all retry at once
+const spread = (min, max) => min + Math.floor(Math.random() * Math.max(0, max - min));
+
+// An error NVIDIA sent inside a stream that had already started with 200,
+// shaped like an HTTP error so the same handling applies
+function inBandError(error, model) {
+  const message = error?.message || JSON.stringify(error).slice(0, 300);
+  const code = Number(error?.code ?? error?.status);
+  return Object.assign(new Error(message), {
+    nimModel: model,
+    nimMessage: message,
+    response: { status: Number.isInteger(code) && code >= 400 ? code : 500, headers: {} }
+  });
 }
 
 // What NVIDIA's bare status codes usually mean, for errors that come without
@@ -591,7 +658,7 @@ const STATUS_HINTS = {
 // One log line per finished reply saying how much the model thought, so it
 // can be checked whether a model really thinks. Lengths are estimated from
 // characters (about 4 per token) unless NVIDIA reported exact counts.
-function thinkingReport({ model, startedAt, thinkChars, replyChars, replyStartedAt, usage }) {
+function thinkingReport({ model, startedAt, thinkChars, replyChars, replyStartedAt, usage, tries = 1 }) {
   const secs = ms => `${(ms / 1000).toFixed(1)}s`;
   const thought = usage?.completion_tokens_details?.reasoning_tokens ?? Math.round(thinkChars / 4);
   const parts = [
@@ -600,6 +667,7 @@ function thinkingReport({ model, startedAt, thinkChars, replyChars, replyStarted
   ];
   if (replyStartedAt) parts.push(`reply text began after ${secs(replyStartedAt - startedAt)}`);
   if (usage?.completion_tokens) parts.push(`NVIDIA counted ${usage.completion_tokens} output tokens`);
+  if (tries > 1) parts.push(`on try ${tries}`);
   return `[PROXY] ${model} done in ${secs(Date.now() - startedAt)}: ${parts.join(', ')}`;
 }
 
@@ -689,6 +757,277 @@ app.post('/v1/chat/completions', async (req, res) => {
     return safeWrite(res, data);
   };
 
+  // Streams one reply, trying NVIDIA again until it completes (see "Patient
+  // streaming" above). Writes the reply or the final error itself.
+  const streamPatiently = async (baseRequest, nimModel) => {
+    const deadline = startedAt + PATIENT_MS;
+    // A client can ask for "waiting" / "started" status lines (SSE comments,
+    // ignored by everyone else) by sending X-Proxy-Status: 1
+    const wantsStatus = /^(1|true|yes)$/i.test(String(req.get('x-proxy-status') || ''));
+    let visibleSent = false; // reply text (or shown thinking) already reached the client
+    let lastStatus = null;
+    const sendStatus = state => {
+      if (!wantsStatus || visibleSent || lastStatus === state) return;
+      startSse();
+      writeToClient(`: proxy-status ${state}\n\n`);
+      lastStatus = state;
+    };
+    const secs = ms => `${(ms / 1000).toFixed(1)}s`;
+    const endWithError = failure => {
+      clearInterval(keepAliveTimer);
+      console.error(`[PROXY] Request failed (${failure.status}): ${failure.message}`);
+      const errorBody = { error: { message: failure.message, type: 'upstream_error', code: failure.status } };
+      if (!res.headersSent) return finishJson(failure.status, errorBody);
+      if (!res.writableEnded) {
+        safeWrite(res, `data: ${JSON.stringify(errorBody)}\n\n`);
+        safeWrite(res, 'data: [DONE]\n\n');
+        res.end();
+      }
+    };
+
+    // Relays one try's stream to the client. Resolves { ok: true } once the
+    // reply is finished (or failed after its text started, which cannot be
+    // retried), or { ok: false, err } when the try should be retried.
+    const relayStream = (upstream, { tryCtrl, armStuck, disarmStuck, attempt, tryStarted }) => new Promise(resolve => {
+      const decoder = new StringDecoder('utf8');
+      let buffer = '';
+      let reasoningOpen = false;
+      let firstTokenAt = null;
+      let settled = false;
+      const measured = { thinkChars: 0, replyChars: 0, replyStartedAt: null, usage: null };
+
+      const finish = outcome => {
+        if (settled) return;
+        settled = true;
+        tryCtrl.signal.removeEventListener('abort', onAbort);
+        upstream.removeAllListeners();
+        // An error after this must not crash the process
+        upstream.on('error', () => {});
+        if (!outcome.ok && !upstream.destroyed) upstream.destroy();
+        resolve(outcome);
+      };
+      const onAbort = () => finish({ ok: false, err: Object.assign(new Error('try cancelled'), { code: 'ERR_CANCELED', nimModel }) });
+      if (tryCtrl.signal.aborted) return onAbort();
+      tryCtrl.signal.addEventListener('abort', onAbort, { once: true });
+
+      const handleLine = line => {
+        if (settled || !line.startsWith('data: ')) return;
+        const payload = line.slice(6).trim();
+        // [DONE] is written once the whole reply has arrived
+        if (payload === '[DONE]') return;
+
+        let data;
+        try {
+          data = JSON.parse(payload);
+        } catch {
+          console.warn('[STREAM] Invalid JSON line:', line.slice(0, 100));
+          writeToClient(`data: ${JSON.stringify({
+            error: { message: 'Upstream sent malformed chunk', type: 'stream_parse_error', details: line.slice(0, 100) }
+          })}\n\n`);
+          return;
+        }
+
+        // NVIDIA can also fail inside a stream that already started with 200
+        if (data.error && !data.choices) {
+          console.warn(`[PROXY] ${nimModel} stream error:`, data.error.message || JSON.stringify(data.error).slice(0, 300));
+          if (!visibleSent) return finish({ ok: false, err: inBandError(data.error, nimModel) });
+          writeToClient(`data: ${JSON.stringify(data)}\n\n`);
+          return;
+        }
+
+        if (data.usage) measured.usage = data.usage;
+        const delta = data.choices?.[0]?.delta;
+        if (delta) {
+          let content = delta.content || '';
+          // Some NIM backends name the field "reasoning" instead of "reasoning_content"
+          const reasoning = delta.reasoning_content ?? delta.reasoning;
+          if (reasoning) measured.thinkChars += reasoning.length;
+          if (delta.content) {
+            measured.replyChars += delta.content.length;
+            measured.replyStartedAt ??= Date.now();
+          }
+          if (reasoning || delta.content) {
+            if (firstTokenAt === null) {
+              firstTokenAt = Date.now();
+              console.log(`[PROXY] ${nimModel} try ${attempt}: first token after ${secs(firstTokenAt - tryStarted)}`);
+              sendStatus('started');
+            }
+            // Still thinking: the model is alive, so the stuck clock starts over
+            if (!visibleSent) armStuck();
+          }
+
+          if (SHOW_REASONING) {
+            if (reasoning && !reasoningOpen) {
+              content = `<thinking>\n${reasoning.replace(/\n/g, '\\n')}`;
+              reasoningOpen = true;
+            } else if (reasoning) {
+              content = reasoning.replace(/\n/g, '\\n');
+            }
+            if (delta.content && reasoningOpen) {
+              // Without reasoning in this chunk, content already holds delta.content
+              content = `${reasoning ? content : ''}\n</thinking>\n\n${delta.content}`;
+              reasoningOpen = false;
+            }
+          }
+
+          delta.content = content;
+          delete delta.reasoning_content;
+          delete delta.reasoning;
+          if (content && !visibleSent) {
+            visibleSent = true;
+            disarmStuck();
+          }
+        }
+
+        writeToClient(`data: ${JSON.stringify(data)}\n\n`);
+      };
+
+      upstream.on('data', chunk => {
+        if (settled) return;
+        buffer += decoder.write(chunk);
+        if (buffer.length > MAX_BUFFER_SIZE) {
+          console.error('[STREAM] Buffer overflow, destroying connection');
+          writeToClient(`data: ${JSON.stringify({ error: { message: 'Stream buffer overflow', type: 'stream_error' } })}\n\n`);
+          writeToClient('data: [DONE]\n\n');
+          clearInterval(keepAliveTimer);
+          res.end();
+          return finish({ ok: true, failed: true });
+        }
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) handleLine(line);
+      });
+
+      upstream.on('end', () => {
+        if (settled) return;
+        buffer += decoder.end();
+        if (buffer.trim()) {
+          for (const line of buffer.split('\n')) handleLine(line);
+        }
+        if (settled) return;
+        // Nothing at all came back: NVIDIA dropped the try, so it is tried again
+        if (!visibleSent && measured.thinkChars === 0 && measured.replyChars === 0) {
+          return finish({
+            ok: false,
+            err: Object.assign(new Error('NVIDIA ended the reply without sending anything'), {
+              nimModel, nimMessage: 'NVIDIA ended the reply without sending anything', response: { status: 502, headers: {} }
+            })
+          });
+        }
+        writeToClient('data: [DONE]\n\n');
+        console.log(thinkingReport({ model: nimModel, startedAt, ...measured, tries: attempt }));
+        streamEndedCleanly = true;
+        clearInterval(keepAliveTimer);
+        if (!res.writableEnded) res.end();
+        finish({ ok: true });
+      });
+
+      upstream.on('error', err => {
+        if (settled) return;
+        if (tryCtrl.signal.aborted || axios.isCancel(err)) return onAbort();
+        console.error('[STREAM] Upstream error:', err.message);
+        if (visibleSent) {
+          writeToClient(`data: ${JSON.stringify({ error: { message: 'Stream interrupted by upstream error', type: 'stream_error' } })}\n\n`);
+          writeToClient('data: [DONE]\n\n');
+          clearInterval(keepAliveTimer);
+          if (!res.writableEnded) res.end();
+          return finish({ ok: true, failed: true });
+        }
+        err.nimModel = nimModel;
+        err.nimMessage ??= err.message;
+        finish({ ok: false, err });
+      });
+    });
+
+    sendStatus('waiting');
+    let failuresInARow = 0;
+    let rateLimits = 0;
+    for (let attempt = 1; ; attempt++) {
+      const tryStarted = Date.now();
+      const tryCtrl = new AbortController();
+      const stopTry = reason => { if (!tryCtrl.signal.aborted) tryCtrl.abort(reason); };
+      const onClientGone = () => stopTry('client');
+      clientGone.signal.addEventListener('abort', onClientGone, { once: true });
+      let stuckTimer = null;
+      const armStuck = () => {
+        clearTimeout(stuckTimer);
+        stuckTimer = setTimeout(() => stopTry('stuck'), STUCK_MS);
+      };
+      const disarmStuck = () => clearTimeout(stuckTimer);
+      armStuck();
+      if (clientGone.signal.aborted) stopTry('client');
+
+      let outcome;
+      let gotStream = false;
+      try {
+        const response = await callModelOnce(baseRequest, nimModel, tryCtrl.signal, attempt);
+        if (attempt === 1) console.log('[PROXY] Model used:', nimModel);
+        gotStream = true;
+        upstreamStream = response.data;
+        startSse();
+        outcome = await relayStream(response.data, { tryCtrl, armStuck, disarmStuck, attempt, tryStarted });
+      } catch (err) {
+        outcome = { ok: false, err };
+      } finally {
+        disarmStuck();
+        clientGone.signal.removeEventListener('abort', onClientGone);
+      }
+
+      if (outcome.ok) return;
+      if (clientGone.signal.aborted) {
+        clearInterval(keepAliveTimer);
+        console.warn(gotStream
+          ? '[STREAM] Client disconnected before the reply finished'
+          : '[PROXY] Client disconnected before NVIDIA answered; request cancelled');
+        return;
+      }
+
+      const err = outcome.err;
+      const stuck = tryCtrl.signal.reason === 'stuck';
+      let delay;
+      let why;
+      if (stuck) {
+        why = `nothing for ${secs(STUCK_MS)}, cancelled`;
+        delay = spread(RETRY_PAUSE_MS * 0.4, RETRY_PAUSE_MS * 1.6);
+      } else {
+        const verdict = patientVerdict(err);
+        if (verdict === 'fatal') return endWithError(upstreamFailure(err));
+        if (verdict === 'rate') {
+          rateLimits++;
+          why = 'rate-limited (429)';
+          delay = retryAfterMs(err) ?? RATE_LIMIT_PAUSE_MS * Math.min(2 ** (rateLimits - 1), 4);
+        } else {
+          failuresInARow++;
+          why = `failed: ${err.response?.status || err.code || ''} ${err.nimMessage || err.message}`.replace(/\s+/g, ' ');
+          delay = Math.min(RETRY_PAUSE_MS * 2 ** (failuresInARow - 1), RETRY_PAUSE_MS * 12) + spread(0, RETRY_PAUSE_MS * 0.6);
+        }
+      }
+
+      const spent = Date.now() - startedAt;
+      if (Date.now() + delay >= deadline) {
+        const minutes = `${Math.max(1, Math.round(spent / 60000))} min`;
+        if (stuck) {
+          return endWithError({
+            status: 504,
+            message: `NVIDIA had no free slot for ${nimModel}: ${attempt} tries over ${minutes} got no reply started. It is overloaded right now; try again later.`
+          });
+        }
+        const failure = upstreamFailure(err);
+        failure.message += ` (gave up after ${attempt} tries in ${minutes})`;
+        return endWithError(failure);
+      }
+
+      console.warn(`[PROXY] ${nimModel} try ${attempt} ${why} after ${secs(Date.now() - tryStarted)} — trying again in ${secs(delay)}`);
+      sendStatus('waiting');
+      await sleep(delay, clientGone.signal);
+      if (clientGone.signal.aborted) {
+        clearInterval(keepAliveTimer);
+        console.warn('[PROXY] Client disconnected before NVIDIA answered; request cancelled');
+        return;
+      }
+    }
+  };
+
   try {
     const {
       model,
@@ -753,6 +1092,11 @@ app.post('/v1/chat/completions', async (req, res) => {
           writeToClient('\n');
         }
       }, Math.max(50, Math.floor(KEEPALIVE_MS / 2)));
+    }
+
+    if (isStream && PATIENT_MS > 0) {
+      await streamPatiently(baseRequest, nimModel);
+      return;
     }
 
     const response = await callModel(baseRequest, nimModel, clientGone.signal);
