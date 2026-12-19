@@ -33,9 +33,15 @@ const NEMOTRON_THINKING = process.env.NEMOTRON_THINKING !== 'off';
 const MINIMAX_REASONING_EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'].includes(process.env.MINIMAX_REASONING_EFFORT)
   ? process.env.MINIMAX_REASONING_EFFORT
   : 'low';
-const MISTRAL_REASONING_EFFORT = ['low', 'medium', 'high'].includes(process.env.MISTRAL_REASONING_EFFORT)
-  ? process.env.MISTRAL_REASONING_EFFORT
-  : 'low';
+// Qwen 4 35B A3B on hosted NIM: none (no thinking), low, high or xhigh;
+// medium and max are 400s
+const QWEN_REASONING_EFFORT = ['none', 'low', 'high', 'xhigh'].includes(process.env.QWEN_REASONING_EFFORT)
+  ? process.env.QWEN_REASONING_EFFORT
+  : 'high';
+// Inkling 2 Small and Mini always think; low up to max sets how long
+const INKLING_REASONING_EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'].includes(process.env.INKLING_REASONING_EFFORT)
+  ? process.env.INKLING_REASONING_EFFORT
+  : 'high';
 
 const MAX_TOKENS_LIMIT = 65536;
 // Render sets RENDER_GIT_COMMIT on every deploy, so the log and /health show
@@ -94,17 +100,23 @@ console.log(KEEPALIVE_MS > 0
   ? `[CONFIG] Keep-alive: every ${KEEPALIVE_MS / 1000}s of silence`
   : '[CONFIG] Keep-alive: OFF');
 if (SHOW_REASONING) console.log('[CONFIG] Reasoning display: ENABLED');
-// Settings that only ever applied to DeepSeek V4.1 Flash, retired by NVIDIA
-const LEFTOVER_SETTINGS = ['ENABLE_THINKING_MODE', 'DEEPSEEK_REASONING_EFFORT'].filter(name => process.env[name]);
-if (LEFTOVER_SETTINGS.length > 0) {
-  const several = LEFTOVER_SETTINGS.length > 1;
-  console.warn(`[CONFIG] Unused setting${several ? 's' : ''}: ${LEFTOVER_SETTINGS.join(', ')} — ${several ? 'they were' : 'it was'} for DeepSeek V4.1 Flash, which NVIDIA retired, and can be deleted`);
+// Settings for models NVIDIA has retired: they do nothing any more
+const RETIRED_SETTINGS = {
+  ENABLE_THINKING_MODE: 'DeepSeek V4.1 Flash',
+  DEEPSEEK_REASONING_EFFORT: 'DeepSeek V4.1 Flash',
+  MISTRAL_REASONING_EFFORT: 'Mistral Large 4'
+};
+for (const [name, model] of Object.entries(RETIRED_SETTINGS)) {
+  if (process.env[name]) {
+    console.warn(`[CONFIG] Unused setting: ${name} — it was for ${model}, which NVIDIA retired, and can be deleted`);
+  }
 }
 console.log(`[CONFIG] GLM-5.3-Flash reasoning effort: ${GLM_REASONING_EFFORT}`);
 console.log(`[CONFIG] Kimi-K3.1-Pro reasoning effort: ${KIMI_REASONING_EFFORT}`);
 console.log(`[CONFIG] Nemotron-3-Ultra / 3.5-Lightning thinking: ${NEMOTRON_THINKING ? 'full' : 'OFF'}`);
 console.log(`[CONFIG] MiniMax-M3.1-Flash reasoning effort: ${MINIMAX_REASONING_EFFORT}`);
-console.log(`[CONFIG] Mistral-Large-4 reasoning effort: ${MISTRAL_REASONING_EFFORT}`);
+console.log(`[CONFIG] Qwen-4-35B-A3B reasoning effort: ${QWEN_REASONING_EFFORT}`);
+console.log(`[CONFIG] Inkling-2-Small / 2-Mini reasoning effort: ${INKLING_REASONING_EFFORT}`);
 console.log(SUPER_VL_THINKING_BUDGET === null
   ? '[CONFIG] Nemotron-3.5-Super-VL thinking: full (no cap)'
   : SUPER_VL_THINKING_BUDGET > 0
@@ -138,20 +150,23 @@ const MODEL_MAPPING = {
   'glm-5.3-flash': 'z-ai/glm-5.3-flash',
   'kimi-k3.1-pro': 'moonshotai/kimi-k3.1-pro',
   'minimax-m3.1-flash': 'minimaxai/minimax-m3.1-flash',
-  'mistral-large-4': 'mistralai/mistral-large-4-1t-a52b'
+  'qwen4-35b-a3b': 'qwen/qwen4-35b-a3b',
+  'inkling-2-small': 'thinkingmachines/inkling-2-small',
+  'inkling-2-mini': 'thinkingmachines/inkling-2-mini'
 };
 
 // Names this proxy used to accept. A client still sending one is told what to
 // switch to instead of getting a bare "Unknown model".
 const OLD_MODEL_NAMES = {
   'gpt-4': { now: 'nemotron-3-ultra' },
-  // NVIDIA retired Nemotron 3 Super on 2026-10-19, GLM-5.3 on 2026-10-27 and
-  // DeepSeek V4.1 Flash on 2026-11-16
+  // NVIDIA retired Nemotron 3 Super on 2026-10-19, GLM-5.3 on 2026-10-27,
+  // DeepSeek V4.1 Flash on 2026-11-16 and Mistral Large 4 on 2026-12-15
   'nemotron-3-super': { retired: 'nvidia/nemotron-3-super-120b-a12b', try: 'nemotron-3-ultra' },
   'gpt-3.5-turbo': { retired: 'nvidia/nemotron-3-super-120b-a12b', try: 'nemotron-3-ultra' },
   'glm-5.3': { retired: 'z-ai/glm-5.3', try: 'glm-5.3-flash' },
   'glm-5.2': { retired: 'z-ai/glm-5.3', try: 'glm-5.3-flash' },
   'deepseek-v4.1-flash': { retired: 'deepseek-ai/deepseek-v4.1-flash', try: 'glm-5.3-flash' },
+  'mistral-large-4': { retired: 'mistralai/mistral-large-4-1t-a52b', try: 'kimi-k3.1-pro' },
   'gpt-4o': { retired: 'deepseek-ai/deepseek-v4-pro-0813', try: 'glm-5.3-flash' },
   'gpt-4-flash': { retired: 'deepseek-ai/deepseek-v4-flash', try: 'glm-5.3-flash' },
   'gemini-pro': { retired: 'nvidia/llama-3.3-nemotron-super-49b-v1.5', try: 'nemotron-3.5-lightning' },
@@ -189,37 +204,25 @@ const KIMI_OPTIONS = {
   maxTemperature: 1
 };
 
-// Mistral Large 4's chat template refuses (HTTP 400) a system message right
-// after an assistant one, an empty assistant message, and, on hosted NIM, a
-// chat that ends with an assistant message unless it is marked as a reply to
-// continue. Rather than fail a whole roleplay turn, the messages are bent to
-// fit: such a system message becomes a user-side note, empty assistant
-// messages are dropped, and a trailing assistant message is continued.
-function fitMistralTemplate(messages) {
-  const fields = {};
-  if (!Array.isArray(messages)) return { messages, fields };
+// Qwen 4 35B A3B (NVIDIA added it on 2026-12-17). A top-level
+// reasoning_effort sets how long it thinks: none turns thinking off, then
+// low/high/xhigh (medium and max are 400s, reasoning_budget too). NVIDIA's
+// page allows a temperature of at most 1, so a higher one is lowered to 1.
+const QWEN_OPTIONS = {
+  requestFields: { reasoning_effort: QWEN_REASONING_EFFORT },
+  reasoningTokens: REASONING_TOKENS[QWEN_REASONING_EFFORT],
+  maxTemperature: 1
+};
 
-  const out = [];
-  for (const message of messages) {
-    if (message?.role === 'assistant' && !message.tool_calls?.length) {
-      const empty = message.content == null || message.content === '' ||
-        (Array.isArray(message.content) && message.content.length === 0);
-      if (empty) continue;
-    }
-    if (message?.role === 'system' && out.length > 0 && out[out.length - 1].role === 'assistant') {
-      const text = typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
-      out.push({ role: 'user', content: `[System note]\n${text}` });
-      continue;
-    }
-    out.push(message);
-  }
-
-  if (out.length > 0 && out[out.length - 1].role === 'assistant') {
-    fields.continue_final_message = true;
-    fields.add_generation_prompt = false;
-  }
-  return { messages: out, fields };
-}
+// Inkling 2 Small and Mini, from Thinking Machines (added 2026-12-04 and
+// 2026-12-11). They always think: a top-level reasoning_effort of low up to
+// max sets how long, "none" is accepted but they still think, and
+// chat_template_kwargs switches are ignored. Temperature goes up to 2.
+const INKLING_OPTIONS = {
+  requestFields: { reasoning_effort: INKLING_REASONING_EFFORT },
+  reasoningTokens: REASONING_TOKENS[INKLING_REASONING_EFFORT],
+  maxTemperature: 2
+};
 
 // Nemotron 3.5 Super VL thinks by default, and long (11-16K tokens on a test
 // task on hosted NIM). Full thinking is its most accurate mode, so that is
@@ -249,17 +252,6 @@ const MINIMAX_OPTIONS = {
   reasoningTokens: REASONING_TOKENS[MINIMAX_REASONING_EFFORT]
 };
 
-// Mistral Large 4 always thinks. On hosted NIM only a top-level
-// reasoning_effort of low/medium/high works (anything else is a 400, and
-// chat_template_kwargs thinking switches are ignored); without one the
-// template picks the slowest, high. Its template is also strict about message
-// order, which fitMistralTemplate() takes care of.
-const MISTRAL_OPTIONS = {
-  requestFields: { reasoning_effort: MISTRAL_REASONING_EFFORT },
-  reasoningTokens: REASONING_TOKENS[MISTRAL_REASONING_EFFORT],
-  fitMessages: fitMistralTemplate
-};
-
 // Nemotron 3 Ultra and 3.5 Lightning default to thinking in their chat
 // templates, but nothing guaranteed NVIDIA did, so it is now asked for
 // explicitly: full thinking (not medium_effort), extra room for it, and the
@@ -280,9 +272,11 @@ const MODEL_OPTIONS = {
   'nvidia/nemotron-3.5-lightning-30b-a3b': NEMOTRON_OPTIONS,
   'nvidia/nemotron-3.5-super-vl-120b-a12b': SUPER_VL_OPTIONS,
   'minimaxai/minimax-m3.1-flash': MINIMAX_OPTIONS,
-  'mistralai/mistral-large-4-1t-a52b': MISTRAL_OPTIONS,
   'z-ai/glm-5.3-flash': GLM_OPTIONS,
-  'moonshotai/kimi-k3.1-pro': KIMI_OPTIONS
+  'moonshotai/kimi-k3.1-pro': KIMI_OPTIONS,
+  'qwen/qwen4-35b-a3b': QWEN_OPTIONS,
+  'thinkingmachines/inkling-2-small': INKLING_OPTIONS,
+  'thinkingmachines/inkling-2-mini': INKLING_OPTIONS
 };
 
 // ─── Middleware ─────────────────────────────────────────────────────────────
@@ -735,22 +729,17 @@ app.post('/v1/chat/completions', async (req, res) => {
     const askedTokens = Number(max_tokens);
     const replyTokens = Number.isFinite(askedTokens) && askedTokens >= 1 ? Math.floor(askedTokens) : DEFAULT_MAX_TOKENS;
 
-    const fitted = modelOptions.fitMessages
-      ? modelOptions.fitMessages(added.messages)
-      : { messages: added.messages, fields: {} };
-
     const requestedTemperature = temperature ?? 0.7;
     const baseRequest = {
-      messages: fitted.messages,
-      // Lowered to the model's maximum where NIM has one (Kimi: 1)
+      messages: added.messages,
+      // Lowered to the model's maximum where NIM has one (Kimi, Qwen: 1; Inkling: 2)
       temperature: typeof requestedTemperature === 'number' && requestedTemperature > (modelOptions.maxTemperature ?? Infinity)
         ? modelOptions.maxTemperature
         : requestedTemperature,
       max_tokens: Math.min(replyTokens + (modelOptions.reasoningTokens || 0), MAX_TOKENS_LIMIT, modelOptions.maxOutput ?? Infinity),
       stream: stream || false,
       chat_template_kwargs: modelOptions.chat_template_kwargs,
-      ...modelOptions.requestFields,
-      ...fitted.fields
+      ...modelOptions.requestFields
     };
 
     if (KEEPALIVE_MS > 0) {

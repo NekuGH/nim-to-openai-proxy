@@ -37,7 +37,8 @@ async function startProxy(nimUrl, extraEnv = {}) {
   }
   for (const k of ['SHOW_REASONING', 'ENABLE_THINKING_MODE', 'SKIP_VALIDATION', 'DISCORD_WEBHOOK_URL',
     'GLM_REASONING_EFFORT', 'DEEPSEEK_REASONING_EFFORT', 'KIMI_REASONING_EFFORT', 'REQUEST_TIMEOUT_MS', 'KEEPALIVE_MS', 'RENDER_GIT_COMMIT',
-    'MINIMAX_REASONING_EFFORT', 'MISTRAL_REASONING_EFFORT', 'SUPER_VL_THINKING_BUDGET', 'DEFAULT_MAX_TOKENS', 'NEMOTRON_THINKING',
+    'MINIMAX_REASONING_EFFORT', 'MISTRAL_REASONING_EFFORT', 'QWEN_REASONING_EFFORT', 'INKLING_REASONING_EFFORT',
+    'SUPER_VL_THINKING_BUDGET', 'DEFAULT_MAX_TOKENS', 'NEMOTRON_THINKING',
     'INSTRUCTIONS_PATH', 'INSTRUCTIONS_POSITION', 'LOREBOOK_PATH', 'LOREBOOK_SCAN_DEPTH', 'LOREBOOK_TOKEN_BUDGET']) {
     delete env[k];
   }
@@ -169,11 +170,25 @@ describe('default config (thinking hidden)', () => {
       maxTokens: 8192 + 4096
     },
     {
-      alias: 'mistral-large-4',
-      nimId: 'mistralai/mistral-large-4-1t-a52b',
+      alias: 'qwen4-35b-a3b',
+      nimId: 'qwen/qwen4-35b-a3b',
       kwargs: undefined,
-      fields: { reasoning_effort: 'low' },
-      maxTokens: 8192 + 4096
+      fields: { reasoning_effort: 'high' },
+      maxTokens: 8192 + 8192
+    },
+    {
+      alias: 'inkling-2-small',
+      nimId: 'thinkingmachines/inkling-2-small',
+      kwargs: undefined,
+      fields: { reasoning_effort: 'high' },
+      maxTokens: 8192 + 8192
+    },
+    {
+      alias: 'inkling-2-mini',
+      nimId: 'thinkingmachines/inkling-2-mini',
+      kwargs: undefined,
+      fields: { reasoning_effort: 'high' },
+      maxTokens: 8192 + 8192
     }
   ];
 
@@ -291,10 +306,12 @@ describe('default config (thinking hidden)', () => {
     assert.equal(res.status, 400);
     const body = await res.json();
     assert.equal(body.error.code, 'model_not_found');
-    for (const alias of ['kimi-k3.1-pro', 'glm-5.3-flash', 'minimax-m3.1-flash']) {
+    for (const alias of ['kimi-k3.1-pro', 'glm-5.3-flash', 'qwen4-35b-a3b', 'inkling-2-small', 'inkling-2-mini']) {
       assert.ok(body.error.message.includes(alias), `${alias} not listed`);
     }
-    assert.ok(!body.error.message.includes('deepseek'), 'a retired model must not be offered');
+    for (const retired of ['deepseek', 'mistral']) {
+      assert.ok(!body.error.message.includes(retired), `retired ${retired} must not be offered`);
+    }
     assert.equal(nim.requests.length, before, 'unknown alias must not reach NIM');
   });
 
@@ -320,7 +337,7 @@ describe('default config (thinking hidden)', () => {
       assert.equal(res.status, 400);
       assert.match((await res.json()).error.message, new RegExp(`renamed to "${now.replace('.', '\\.')}"`));
     }
-    for (const [oldName, suggestion] of [['deepseek-v4.1-flash', 'glm-5.3-flash'],
+    for (const [oldName, suggestion] of [['deepseek-v4.1-flash', 'glm-5.3-flash'], ['mistral-large-4', 'kimi-k3.1-pro'],
       ['gpt-4o', 'glm-5.3-flash'], ['gpt-4-flash', 'glm-5.3-flash'],
       ['gemini-pro', 'nemotron-3.5-lightning'], ['gpt-3.5o', 'nemotron-3.5-lightning'],
       ['nemotron-3-super', 'nemotron-3-ultra'], ['gpt-3.5-turbo', 'nemotron-3-ultra'],
@@ -904,9 +921,9 @@ async function waitFor(check, message, timeoutMs = 2000) {
   }
 }
 
-// ─── Mistral Large 4's strict template ─────────────────────────────────────
+// ─── Messages pass through ─────────────────────────────────────────────────
 
-describe("mistral-large-4: messages are fitted to its strict template", () => {
+describe('messages reach NVIDIA exactly as the client sent them', () => {
   let nim;
   let proxy;
 
@@ -919,56 +936,30 @@ describe("mistral-large-4: messages are fitted to its strict template", () => {
     await nim?.close();
   });
 
-  it('turns a system message after a bot message into a note, and drops empty bot messages', async () => {
-    const messages = [
-      { role: 'system', content: 'You are Mira.' },
-      { role: 'assistant', content: 'Mira looks up from her ledger.' },
-      { role: 'system', content: 'Memory: the bells rang last night.' },
-      { role: 'user', content: 'What happened?' },
-      { role: 'assistant', content: '' },
-      { role: 'user', content: 'Hello?' }
-    ];
-    const res = await chat(proxy, { model: 'mistral-large-4', messages });
-    assert.equal(res.status, 200, JSON.stringify(await res.clone().json()));
-    assert.equal((await res.json()).choices[0].message.content, answerFor('mistralai/mistral-large-4-1t-a52b'));
+  // Several system messages, an empty bot message and a chat that ends with a
+  // bot message: all accepted by the current models, so nothing is rewritten
+  const messages = [
+    { role: 'system', content: 'You are Mira.' },
+    { role: 'assistant', content: '' },
+    { role: 'system', content: 'Memory: the bells rang last night.' },
+    { role: 'user', content: 'Hi' },
+    { role: 'assistant', content: 'Mira opened the door and' }
+  ];
 
-    assert.deepEqual(nim.lastRequest().messages, [
-      { role: 'system', content: 'You are Mira.' },
-      { role: 'assistant', content: 'Mira looks up from her ledger.' },
-      { role: 'user', content: '[System note]\nMemory: the bells rang last night.' },
-      { role: 'user', content: 'What happened?' },
-      { role: 'user', content: 'Hello?' }
-    ]);
-    assert.equal(nim.lastRequest().continue_final_message, undefined);
-  });
-
-  it('continues a chat that ends with a bot message instead of failing', async () => {
-    const messages = [...MESSAGES, { role: 'assistant', content: 'Mira opened the door and' }];
-    const res = await chat(proxy, { model: 'mistral-large-4', messages, stream: true });
-    assert.equal(res.status, 200);
-    assert.equal(streamedContent(parseSse(await res.text())), answerFor('mistralai/mistral-large-4-1t-a52b'));
-    const sent = nim.lastRequest();
-    assert.equal(sent.continue_final_message, true);
-    assert.equal(sent.add_generation_prompt, false);
-  });
-
-  it('leaves other models\' messages exactly as the client sent them', async () => {
-    const messages = [
-      { role: 'system', content: 'You are Mira.' },
-      { role: 'assistant', content: '' },
-      { role: 'system', content: 'Memory.' },
-      { role: 'user', content: 'Hi' }
-    ];
-    const res = await chat(proxy, { model: 'glm-5.3-flash', messages });
-    assert.equal(res.status, 200);
-    assert.deepEqual(nim.lastRequest().messages, messages);
-    assert.equal(nim.lastRequest().continue_final_message, undefined);
-  });
+  for (const model of ['glm-5.3-flash', 'qwen4-35b-a3b', 'inkling-2-small']) {
+    it(model, async () => {
+      const res = await chat(proxy, { model, messages, stream: true });
+      assert.equal(res.status, 200);
+      await res.text();
+      assert.deepEqual(nim.lastRequest().messages, messages);
+      assert.equal(nim.lastRequest().continue_final_message, undefined);
+    });
+  }
 });
 
 // ─── Settings for the new models ───────────────────────────────────────────
 
-describe('settings for Super VL, Kimi, MiniMax and Mistral', () => {
+describe('settings for Super VL, Kimi, MiniMax, Qwen and Inkling', () => {
   const started = [];
   after(async () => {
     for (const { proxy, nim } of started) {
@@ -983,23 +974,44 @@ describe('settings for Super VL, Kimi, MiniMax and Mistral', () => {
     return { proxy, nim };
   };
 
-  it('honours MINIMAX_REASONING_EFFORT, MISTRAL_REASONING_EFFORT and SUPER_VL_THINKING_BUDGET=0', async () => {
-    const { proxy, nim } = await setup({ MINIMAX_REASONING_EFFORT: 'max', MISTRAL_REASONING_EFFORT: 'medium', SUPER_VL_THINKING_BUDGET: '0' });
+  it('honours MINIMAX_, QWEN_ and INKLING_REASONING_EFFORT and SUPER_VL_THINKING_BUDGET=0', async () => {
+    const { proxy, nim } = await setup({
+      MINIMAX_REASONING_EFFORT: 'max', QWEN_REASONING_EFFORT: 'xhigh', INKLING_REASONING_EFFORT: 'low', SUPER_VL_THINKING_BUDGET: '0'
+    });
     assert.ok(proxy.logs().includes('Nemotron-3.5-Super-VL thinking: OFF'), proxy.logs());
+    assert.ok(proxy.logs().includes('Qwen-4-35B-A3B reasoning effort: xhigh'), proxy.logs());
+    assert.ok(proxy.logs().includes('Inkling-2-Small / 2-Mini reasoning effort: low'), proxy.logs());
 
     await chat(proxy, { model: 'minimax-m3.1-flash', messages: MESSAGES, max_tokens: 500 });
     assert.deepEqual(nim.lastRequest().chat_template_kwargs, { reasoning_effort: 'max' });
     assert.equal(nim.lastRequest().max_tokens, 500 + 16384);
 
-    await chat(proxy, { model: 'mistral-large-4', messages: MESSAGES, max_tokens: 500 });
-    assert.equal(nim.lastRequest().reasoning_effort, 'medium');
-    assert.equal(nim.lastRequest().max_tokens, 500 + 8192);
+    let res = await chat(proxy, { model: 'qwen4-35b-a3b', messages: MESSAGES, max_tokens: 500 });
+    assert.equal(res.status, 200);
+    assert.equal(nim.lastRequest().reasoning_effort, 'xhigh');
+    assert.equal(nim.lastRequest().max_tokens, 500 + 16384);
 
-    const res = await chat(proxy, { model: 'nemotron-3.5-super-vl', messages: MESSAGES, max_tokens: 500 });
+    for (const model of ['inkling-2-small', 'inkling-2-mini']) {
+      res = await chat(proxy, { model, messages: MESSAGES, max_tokens: 500 });
+      assert.equal(res.status, 200);
+      assert.equal(nim.lastRequest().reasoning_effort, 'low', model);
+      assert.equal(nim.lastRequest().max_tokens, 500 + 4096, model);
+    }
+
+    res = await chat(proxy, { model: 'nemotron-3.5-super-vl', messages: MESSAGES, max_tokens: 500 });
     assert.equal(res.status, 200);
     assert.deepEqual(nim.lastRequest().chat_template_kwargs, { enable_thinking: false });
     assert.equal(nim.lastRequest().max_tokens, 500);
     assert.equal(nim.lastRequest().top_p, 0.95);
+  });
+
+  it('QWEN_REASONING_EFFORT=none turns Qwen thinking off, with no extra room', async () => {
+    const { proxy, nim } = await setup({ QWEN_REASONING_EFFORT: 'none', SHOW_REASONING: 'true' });
+    const res = await chat(proxy, { model: 'qwen4-35b-a3b', messages: MESSAGES, max_tokens: 900 });
+    assert.equal(res.status, 200);
+    assert.equal(nim.lastRequest().reasoning_effort, 'none');
+    assert.equal(nim.lastRequest().max_tokens, 900);
+    assert.equal((await res.json()).choices[0].message.content, answerFor('qwen/qwen4-35b-a3b'), 'no thinking to show');
   });
 
   it('KIMI_REASONING_EFFORT=none turns Kimi thinking off, with no extra room', async () => {
@@ -1028,11 +1040,27 @@ describe('settings for Super VL, Kimi, MiniMax and Mistral', () => {
     assert.equal(nim.lastRequest().temperature, 1.5);
   });
 
-  it('says the old DeepSeek settings can be deleted', async () => {
-    const { proxy } = await setup({ ENABLE_THINKING_MODE: 'true', DEEPSEEK_REASONING_EFFORT: 'max' });
-    assert.ok(proxy.logs().includes('Unused settings: ENABLE_THINKING_MODE, DEEPSEEK_REASONING_EFFORT — they were for'), proxy.logs());
-    const one = await setup({ ENABLE_THINKING_MODE: 'true' });
-    assert.ok(one.proxy.logs().includes('Unused setting: ENABLE_THINKING_MODE — it was for'), one.proxy.logs());
+  it('lowers Qwen to 1 and Inkling to 2, keeping lower temperatures as they are', async () => {
+    const { proxy, nim } = await setup({});
+    for (const [model, asked, sent] of [
+      ['qwen4-35b-a3b', 1.5, 1], ['qwen4-35b-a3b', 0.6, 0.6],
+      ['inkling-2-small', 1.5, 1.5], ['inkling-2-small', 2.5, 2], ['inkling-2-mini', 3, 2]
+    ]) {
+      const res = await chat(proxy, { model, messages: MESSAGES, temperature: asked });
+      assert.equal(res.status, 200, `${model} at ${asked}`);
+      assert.equal(nim.lastRequest().temperature, sent, `${model} at ${asked}`);
+    }
+  });
+
+  it('says settings for retired models can be deleted', async () => {
+    const { proxy } = await setup({ ENABLE_THINKING_MODE: 'true', DEEPSEEK_REASONING_EFFORT: 'max', MISTRAL_REASONING_EFFORT: 'low' });
+    for (const line of [
+      'Unused setting: ENABLE_THINKING_MODE — it was for DeepSeek V4.1 Flash, which NVIDIA retired',
+      'Unused setting: DEEPSEEK_REASONING_EFFORT — it was for DeepSeek V4.1 Flash, which NVIDIA retired',
+      'Unused setting: MISTRAL_REASONING_EFFORT — it was for Mistral Large 4, which NVIDIA retired'
+    ]) {
+      assert.ok(proxy.logs().includes(line), `${line}\n${proxy.logs()}`);
+    }
   });
 
   it('caps Super VL thinking when SUPER_VL_THINKING_BUDGET is a number', async () => {
@@ -1044,14 +1072,21 @@ describe('settings for Super VL, Kimi, MiniMax and Mistral', () => {
   });
 
   it('falls back to safe defaults for values the models would reject', async () => {
-    // "max" is a 400 on hosted Mistral Large 4; a budget must be a whole token count
-    const { proxy, nim } = await setup({ MISTRAL_REASONING_EFFORT: 'max', MINIMAX_REASONING_EFFORT: 'ultra', SUPER_VL_THINKING_BUDGET: 'lots' });
+    // "medium" is a 400 on hosted Qwen 4, Inkling still thinks on "none", and a
+    // budget must be a whole token count
+    const { proxy, nim } = await setup({
+      QWEN_REASONING_EFFORT: 'medium', INKLING_REASONING_EFFORT: 'none', MINIMAX_REASONING_EFFORT: 'ultra', SUPER_VL_THINKING_BUDGET: 'lots'
+    });
     assert.ok(proxy.logs().includes('Ignoring SUPER_VL_THINKING_BUDGET=lots'), proxy.logs());
     assert.ok(proxy.logs().includes('Nemotron-3.5-Super-VL thinking: full (no cap)'), proxy.logs());
 
-    const res = await chat(proxy, { model: 'mistral-large-4', messages: MESSAGES });
+    let res = await chat(proxy, { model: 'qwen4-35b-a3b', messages: MESSAGES });
     assert.equal(res.status, 200);
-    assert.equal(nim.lastRequest().reasoning_effort, 'low');
+    assert.equal(nim.lastRequest().reasoning_effort, 'high');
+
+    res = await chat(proxy, { model: 'inkling-2-mini', messages: MESSAGES });
+    assert.equal(res.status, 200);
+    assert.equal(nim.lastRequest().reasoning_effort, 'high');
 
     await chat(proxy, { model: 'minimax-m3.1-flash', messages: MESSAGES });
     assert.deepEqual(nim.lastRequest().chat_template_kwargs, { reasoning_effort: 'low' });

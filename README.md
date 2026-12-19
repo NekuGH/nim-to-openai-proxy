@@ -32,7 +32,9 @@ Node.js 24+, a NVAPI/Nim API key, a deployment platform (though if you follow th
 | `kimi-k3.1-pro` | `moonshotai/kimi-k3.1-pro` | Moonshot's biggest model, 1M context, can read images, thinks first (see below). New, not yet tested live | Slow | not yet known |
 | `nemotron-3.5-super-vl` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | NVIDIA's newest Super, can read images, thinks first (capped, see below). New, not yet tested live | Medium | not yet known |
 | `minimax-m3.1-flash` | `minimaxai/minimax-m3.1-flash` | Fast, can read images, thinks only when it needs to; 262K-token context. New, not yet tested live | Fast-Medium | not yet known |
-| `mistral-large-4` | `mistralai/mistral-large-4-1t-a52b` | Mistral's biggest model, can read images, always thinks first. New, not yet tested live | Medium-Slow | not yet known |
+| `qwen4-35b-a3b` | `qwen/qwen4-35b-a3b` | Small, quick Qwen 4, 1M context, can read images, thinking can be switched off (see below). New, not yet tested live | Fast | not yet known |
+| `inkling-2-small` | `thinkingmachines/inkling-2-small` | Thinking Machines' big model (594B, 17B active), 1M context, can read images, always thinks first. New, not yet tested live | Medium-Slow | not yet known |
+| `inkling-2-mini` | `thinkingmachines/inkling-2-mini` | Its small sibling (26B, 3.4B active), quicker, always thinks first. New, not yet tested live | Fast-Medium | not yet known |
 
 ### Renamed and removed models
 
@@ -44,6 +46,7 @@ If your client still uses an old name, the proxy answers with an error that says
 | `nemotron-3-super`, `gpt-3.5-turbo` | `nemotron-3-ultra` | NVIDIA retired Nemotron 3 Super on Oct 19 2026 |
 | `glm-5.3`, `glm-5.2` | `glm-5.3-flash` | NVIDIA retired GLM-5.3 on Oct 27 2026 (and GLM-5.2 before it) |
 | `deepseek-v4.1-flash` | `glm-5.3-flash` | NVIDIA retired DeepSeek V4.1 Flash on Nov 16 2026 |
+| `mistral-large-4` | `kimi-k3.1-pro` | NVIDIA retired Mistral Large 4 on Dec 15 2026 |
 | `gpt-4o`, `gpt-4-flash` | `glm-5.3-flash` | NVIDIA retired DeepSeek V4 Pro and V4 Flash |
 | `gemini-pro`, `gpt-3.5o` | `nemotron-3.5-lightning` | NVIDIA retired Llama-3.3-Nemotron-Super-49B and Nemotron-Mini-4B |
 
@@ -70,22 +73,29 @@ If your client still uses an old name, the proxy answers with an error that says
 - **Size matters more than version.** Nemotron 3.5 Super VL is newer than Nemotron 3 Ultra, but it's NVIDIA's mid-size tier (120B parameters, 12B active per token) against Ultra's 550B (55B active), so don't expect it to be smarter just because it's 3.5.
 - NVIDIA recommends **temperature 1.0** for Nemotron text, so set that in JanitorAI for these models.
 
-### Nemotron 3.5 Super VL, MiniMax M3.1 Flash and Mistral Large 4 notes
+### Nemotron 3.5 Super VL and MiniMax M3.1 Flash notes
 
-All three think before they answer. As with GLM, the thinking is hidden unless `SHOW_REASONING=true`, and the proxy adds extra token room on top of your max tokens so the thinking can't eat the reply.
+Both think before they answer. As with GLM, the thinking is hidden unless `SHOW_REASONING=true`, and the proxy adds extra token room on top of your max tokens so the thinking can't eat the reply.
 
 - **`nemotron-3.5-super-vl`** is set up to be as smart as it can be: full thinking with no cap (its most accurate mode; it can think for 11–16K tokens on hard prompts), 32K tokens of room for that thinking on top of the reply, and NVIDIA's recommended `top_p` of 0.95. NVIDIA also recommends **temperature 1.0** for text, so set that in JanitorAI when you use this model. Full thinking is slower; `SUPER_VL_THINKING_BUDGET` can cap it (e.g. `8192` tokens) or turn it off (`0`) for faster replies.
 - **`minimax-m3.1-flash`** decides by itself whether a turn needs thinking. `MINIMAX_REASONING_EFFORT` (`low` / `medium` / `high` / `xhigh` / `max`, default `low`) sets how hard it thinks when it does. Its context is 262,144 tokens, smaller than the others; a chat that outgrows it gets a clear "chat too long" error.
-- **`mistral-large-4`** always thinks; `MISTRAL_REASONING_EFFORT` (`low` / `medium` / `high`, default `low`) sets how long. Without a setting the model would pick `high`, the slowest. Its chat format is strict, so the proxy quietly fits the messages to it: a system message right after a bot message becomes a "[System note]" from your side, empty bot messages are dropped, and a chat that ends with a bot message is continued instead of rejected.
+
+### Qwen 4 and Inkling 2 notes
+
+All three think before they answer by default (only Qwen's thinking can be switched off), set by a reasoning effort, with the thinking hidden unless `SHOW_REASONING=true` and extra token room added on top of your max tokens (8192 at `high`).
+
+- **`qwen4-35b-a3b`** is Alibaba's Qwen 4, a small model (35B parameters, only 3B active per word), so it's quick. `QWEN_REASONING_EFFORT` sets how long it thinks: `none` (thinking off, quickest), `low`, `high` (default) or `xhigh`. NVIDIA's page allows a temperature of at most 1 for it, so a higher temperature from JanitorAI is lowered to 1.
+- **`inkling-2-small`** and **`inkling-2-mini`** come from Thinking Machines. Despite its name, Small is the big one (594B parameters, 17B active per word); Mini (26B, 3.4B active) is quicker. They always think, and `INKLING_REASONING_EFFORT` (`low` / `medium` / `high` / `xhigh` / `max`, default `high`) sets how long for both. Their temperature goes up to 2; anything higher is lowered to 2.
+- All three can read images, up to 4 per chat on NVIDIA.
 
 ### Filter Guide
 
 | If your RP involves... | Avoid | Use instead |
 |---|---|---|
 | Dark themes, violence, mature content | Chinese-made models can filter more (`glm-5.3-flash` has medium filters) | `nemotron-3-ultra`, `nemotron-3.5-lightning` |
-| Fast responses needed | `glm-5.3-flash` and `kimi-k3.1-pro` (they think before replying) | `nemotron-3.5-lightning`, `minimax-m3.1-flash` |
+| Fast responses needed | `glm-5.3-flash` and `kimi-k3.1-pro` (they think before replying) | `nemotron-3.5-lightning`, `minimax-m3.1-flash`, `qwen4-35b-a3b` with `QWEN_REASONING_EFFORT=none` |
 | Long context / memory | — | `nemotron-3-ultra`, `glm-5.3-flash`, `kimi-k3.1-pro` |
-| Sending images | Text-only models | `glm-5.3-flash`, `kimi-k3.1-pro`, `nemotron-3.5-super-vl`, `minimax-m3.1-flash`, `mistral-large-4` |
+| Sending images | Text-only models | `glm-5.3-flash`, `kimi-k3.1-pro`, `nemotron-3.5-super-vl`, `minimax-m3.1-flash`, `qwen4-35b-a3b`, `inkling-2-small`, `inkling-2-mini` |
 | Testing / very fast replies | — | `nemotron-3.5-lightning` |
 
 ### No Fallback
@@ -164,7 +174,8 @@ After deploying, you can set these in your host's environment settings (Render: 
 | `GLM_REASONING_EFFORT` | `low` / `high` / `max` | How long `glm-5.3-flash` thinks before replying (default `low`) |
 | `KIMI_REASONING_EFFORT` | `none` / `low` / `medium` / `high` / `max` | How long `kimi-k3.1-pro` thinks (default `high`; `none` = no thinking) |
 | `MINIMAX_REASONING_EFFORT` | `low` / `medium` / `high` / `xhigh` / `max` | How hard `minimax-m3.1-flash` thinks (default `low`) |
-| `MISTRAL_REASONING_EFFORT` | `low` / `medium` / `high` | How long `mistral-large-4` thinks (default `low`) |
+| `QWEN_REASONING_EFFORT` | `none` / `low` / `high` / `xhigh` | How long `qwen4-35b-a3b` thinks (default `high`; `none` = no thinking) |
+| `INKLING_REASONING_EFFORT` | `low` / `medium` / `high` / `xhigh` / `max` | How long `inkling-2-small` and `inkling-2-mini` think (default `high`) |
 | `SUPER_VL_THINKING_BUDGET` | tokens | Cap on how long `nemotron-3.5-super-vl` thinks (default: no cap, full thinking; `0` = no thinking) |
 | `NEMOTRON_THINKING` | `off` | Turns off thinking for `nemotron-3-ultra` and `nemotron-3.5-lightning` (default: full thinking) |
 | `DEFAULT_MAX_TOKENS` | tokens | The reply ceiling when your client sets no max tokens, or 0 ("unlimited" in JanitorAI). The model still stops when it's done; this only stops a runaway reply (default `8192`) |
@@ -177,7 +188,7 @@ After deploying, you can set these in your host's environment settings (Render: 
 | `LOREBOOK_TOKEN_BUDGET` | number | Roughly how many tokens of lore can be added per message (default `2048`) |
 
 
-`ENABLE_THINKING_MODE` and `DEEPSEEK_REASONING_EFFORT` were for the retired DeepSeek V4.1 Flash and no longer do anything; the log reminds you if they're still set, and you can delete them. For the `true` switches, set `false` or remove the variable to turn them off; `KEEPALIVE_MS=0` turns keep-alive off. The proxy reads these when it starts, so a change takes effect after the next deploy (on Render, "Save and deploy"). A value it can't use is ignored with a warning in the log.
+`ENABLE_THINKING_MODE` and `DEEPSEEK_REASONING_EFFORT` (for DeepSeek V4.1 Flash) and `MISTRAL_REASONING_EFFORT` (for Mistral Large 4) belong to retired models and no longer do anything; the log reminds you if they're still set, and you can delete them. For the `true` switches, set `false` or remove the variable to turn them off; `KEEPALIVE_MS=0` turns keep-alive off. The proxy reads these when it starts, so a change takes effect after the next deploy (on Render, "Save and deploy"). A value it can't use is ignored with a warning in the log.
 
 ### Troubleshooting
 
